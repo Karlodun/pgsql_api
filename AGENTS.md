@@ -21,6 +21,10 @@ adding permission logic here changes the design — ask the owner first.
   default, **not** a security boundary (client SQL may contain its own `SET ROLE`).
 - `logout` destroys the **entire** PHP session (all connections, all credentials) and
   clears the cookie. Never weaken it to a per-connection disconnect (owner decision).
+- `connect` performs **no role-attribute checks** in PHP: whether a role — superuser
+  included — may authenticate is decided by PostgreSQL itself (`pg_hba.conf`,
+  profiles, role grants). Owner decision 2026-12-09; do not add PHP-side rejects for
+  superuser or other role attributes.
 - Credentials are stored in plaintext in the PHP session **by owner decision**
   (issue #11 is deliberately open). Do not add encryption on the same host as a
   "fix" without asking.

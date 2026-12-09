@@ -117,12 +117,34 @@ Behavior notes:
 
 ## Security
 
-The design accepts a clear trade-off — understand it before deploying:
+### Trust model
 
-- **Anyone who reaches the endpoint may send any SQL.** GRANTs and RLS are your only
-  real boundaries; treat the PHP layer as authentication plumbing, not as an
-  application firewall. Never connect roles with `superuser` or
-  `pg_execute_server_program` through this API from untrusted networks.
+pgsql_api extends PostgreSQL's own authentication surface to the browser. The PHP
+layer adds no permission logic of its own (push-down) — three PostgreSQL mechanisms
+do the real work:
+
+- **`pg_hba.conf` decides who can get in.** Which roles may authenticate from the
+  web server's address, with which method, is PostgreSQL's own access control —
+  including for superusers. This API intentionally performs no role-attribute checks
+  in PHP; if your pg_hba only has lines for your application roles, superusers
+  cannot enter from the web server (no matching line means denied).
+- **GRANTs and RLS decide what a connected role may do.** Anyone who reaches the
+  endpoint may send any SQL from the browser console — by design. Treat the PHP
+  layer as authentication plumbing, not as an application firewall.
+- **Profiles pin the target.** Profile values win over client input: set `user`
+  (and `dbname`, `host`) in a profile to lock connects to one role and database no
+  matter what the client sends; combine with pg_hba for the source address.
+
+### Consequences to take seriously
+
+- A role that may authenticate through this API and holds `superuser`,
+  `pg_execute_server_program`, `pg_read_server_files` or `pg_write_server_files`
+  can read and execute on the database server (e.g. `COPY ... TO/FROM PROGRAM`).
+  Granting those attributes is a server-trust decision, not a web-app decision.
+- `SECURITY DEFINER` functions run with their owner's rights for everyone holding
+  `EXECUTE` — audit those grants; arbitrary SQL will call them.
+- Triggers with side effects (notifications, external calls) fire under the sending
+  role's privileges, whenever that role reaches the table.
 - Database credentials are stored **in plaintext in the PHP session** (deliberate
   owner decision, tracked in issue #11). Protect session storage: dedicated
   `session.save_path`, restrictive file permissions, short session lifetime, and
