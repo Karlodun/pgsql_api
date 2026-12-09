@@ -21,6 +21,17 @@ function j($x): void {
     exit;
 }
 
+function fail(string $msg, int $http = 400, array $extra = []): void {
+    http_response_code($http);
+    j(['error' => $msg] + $extra);
+}
+
+function pg_fail($pg, string $fallback, int $http = 400): void {
+    $e = pg_last_error($pg) ?: $fallback;
+    @pg_close($pg);
+    fail($e, $http);
+}
+
 function random_conn_id(int $len = 4, int $tries = 10): string {
     // Human-friendly, URL-safe alphabet (no 0/O, no I/l/1)
     $alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz_';
@@ -40,10 +51,8 @@ function random_conn_id(int $len = 4, int $tries = 10): string {
     }
 
     // If we are here — something is seriously wrong
-    j([
-        'error' => 'Unable to generate unique connection id after '
-            . $tries . ' attempts. Increase id length or check session state.'
-    ]);
+    fail('Unable to generate unique connection id after '
+        . $tries . ' attempts. Increase id length or check session state.', 500);
 }
 
 function pg_connection(array $connection, array $profile): mixed
@@ -60,17 +69,26 @@ function pg_connection(array $connection, array $profile): mixed
         $parts[] = $k . '=' . $v;
     }
 
-    if (!$pg = @pg_connect(implode(' ', $parts))) j(['error' => 'Could not connect to database', 'details' => pg_last_error() ?: 'pg_connect() failed']);
+    // PGSQL_CONNECT_FORCE_NEW: never reuse a cached connection — credentials of this
+    // request must apply, not those of an earlier identical conninfo string.
+    if (!$pg = @pg_connect(implode(' ', $parts), PGSQL_CONNECT_FORCE_NEW)) fail('Could not connect to database', 502, ['details' => pg_last_error() ?: 'pg_connect() failed']);
     return $pg;
 }
 
 
-$in = json_decode(file_get_contents('php://input'), true); // if broken -> broken
+// CSRF: only JSON bodies are accepted. A cross-site page cannot send
+// Content-Type: application/json without a CORS preflight, which this script never approves.
+$ctype = strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0]));
+if ($ctype !== 'application/json') fail('Content-Type must be application/json', 415);
+
+$in = json_decode(file_get_contents('php://input'), true);
+if (!is_array($in)) fail('Request body must be a JSON object');
 $action = $in['action'] ?? null;
 
-if (!$action) j(['error' => 'Missing action']);
+if (!$action) fail('Missing action');
 
 if ('get_profiles' === $action) {
+    session_write_close(); // no session state needed: release the lock
     $out = [];
     foreach ($pgsql_profiles as $profile_id => $p) {
         $out[$profile_id] = [
@@ -83,23 +101,24 @@ if ('get_profiles' === $action) {
 }
 
 if ('connect' === $action) {
+    if (!isset($in['profile_id']) || !is_string($in['profile_id'])) fail('Missing profile_id');
     $in['conn_id'] ??= random_conn_id(4);
     $c = $in['credentials'] ?? [];
+    if (!is_array($c)) fail('credentials must be an object');
     // limiting app_name to 64 chars:
     if (isset($c['application_name'])) $c['application_name'] = substr((string)$c['application_name'], 0, 64);
 
     $p = $pgsql_profiles[$in['profile_id']] ?? null;
-    if (!is_array($p)) j(['error' => 'Unknown profile_id: ' . $in['profile_id']]);
+    if (!is_array($p)) fail('Unknown profile_id: ' . $in['profile_id'], 404);
 
     $pg = pg_connection($c, $p);
 
-    if (!$res_dbrole = @pg_query($pg, "select session_user, current_role")) {
-        $e = pg_last_error($pg) ?: 'Could not obtain session and current user';
-        @pg_close($pg);
-        j(['error' => $e]);
-    }
+    if (!$res_dbrole = @pg_query($pg, "select session_user, current_role")) pg_fail($pg, 'Could not obtain session and current user', 502);
 
     $val_dbrole = pg_fetch_assoc($res_dbrole) ?: []; pg_free_result($res_dbrole);
+
+    // first successful login in this session: new session id (session fixation)
+    if (!$_SESSION['connections']) session_regenerate_id(true);
 
     $_SESSION['connections'][$in['conn_id']] = array_merge(
         $c,
@@ -108,6 +127,7 @@ if ('connect' === $action) {
         );
 
     $_SESSION['default_connection'] ??= $in['conn_id'];
+    session_write_close();
 
     @pg_close($pg);
 
@@ -118,11 +138,15 @@ if ('connect' === $action) {
 // all following actions can only happen if we have a valid connection. we pick a connection id:
 $conn_id = $in['conn_id'] ?? $_SESSION['default_connection'];
 // handling missing or broken connections:
-if (!isset($_SESSION['connections'][$conn_id])) j(['error' => 'Connection not found: ' . $conn_id]);
+if (!isset($_SESSION['connections'][$conn_id])) fail('Connection not found: ' . $conn_id, 404);
 
 $c = $_SESSION['connections'][$conn_id]; //connection
 $p = $pgsql_profiles[$c['profile_id']] ?? null; //profile
-if (!is_array($p)) j(['error' => 'Unknown profile_id: ' . ($c['profile_id'] ?? '')]);
+if (!is_array($p)) fail('Unknown profile_id: ' . ($c['profile_id'] ?? ''), 404);
+
+// Only set_role writes to the session. Everything else releases the session lock now,
+// so independent requests of one browser run in parallel.
+if ('set_role' !== $action) session_write_close();
 
 $pg = pg_connection($c, $p);
 // if needed we can supply different current role to act from:
@@ -152,7 +176,7 @@ if ('list_roles' === $action) {
         ) AS roles
         FROM pg_roles r
     ");
-    if (!$res) { $e = pg_last_error($pg) ?: 'Query failed'; @pg_close($pg); j(['error' => $e]); }
+    if (!$res) pg_fail($pg, 'Query failed', 500); // fixed internal SQL, failure is server-side
 
     $row = pg_fetch_assoc($res);
     @pg_close($pg);
@@ -171,4 +195,4 @@ if ('query' === $action) {
     j(['data' => $rows ?: [], 'meta' => $meta]);
 }
 
-j(['error' => 'Invalid action: ' . $action]);
+fail('Invalid action: ' . $action);
