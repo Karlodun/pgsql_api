@@ -32,8 +32,11 @@ adding permission logic here changes the design — ask the owner first.
   profiles, role grants). Owner decision 2026-12-09; do not add PHP-side rejects for
   superuser or other role attributes.
 - Credentials are stored in plaintext in the PHP session **by owner decision**
-  (issue #11 is deliberately open). Do not add encryption on the same host as a
-  "fix" without asking.
+  (issue #11 is deliberately open). The reasoning — and why split-key encryption,
+  same-host encryption, per-request passwords and persistent connections were all
+  rejected — is recorded in SECURITY.md. Do not "fix" this with storage crypto
+  without a new owner decision; the real boundary is pg_hba/network, not file
+  encryption.
 - Query errors are returned verbatim to the client (the client wrote the SQL);
   `pg_connect` diagnostics are scrubbed for secrets and logged server-side.
 - Errors use `fail()` / `pg_fail()` with proper HTTP status codes (see README).
@@ -71,7 +74,10 @@ test.
 
 ## Documentation
 
-`README.md` is the single source of truth for users. When a change alters behavior,
+`README.md` is the single source of truth for users. **`SECURITY.md` is the
+authoritative record of the threat model and all security decisions** (including
+the accepted residual risk on issue #11 and the rejected alternatives) — security
+relevant changes update it in the same change. When a change alters behavior,
 update the README in the same change. This file (AGENTS.md) is for AI contributors;
 keep it consistent with the code.
 
