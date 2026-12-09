@@ -203,7 +203,9 @@ $pg = pg_connection($c, $p);
 
 // Switching the current role. PostgreSQL decides whether the switch is allowed;
 // it is checked with SET ROLE right now and only then stored in the session,
-// so upcoming queries actually run under this role.
+// so upcoming queries actually run under this role. This is a convenience
+// default only, not a security boundary: the client may send its own SET ROLE
+// inside arbitrary SQL (push-down — PostgreSQL decides, see issue #15).
 if ('set_role' === $action) {
     if (!array_key_exists('role', $in)) fail('Missing role');
     $role = $in['role'] ?? $c['session_user']; // null = back to the login role
@@ -214,7 +216,9 @@ if ('set_role' === $action) {
     j(['data' => ['current_role' => (string)$role]]);
 }
 
-// changing current role for upcoming queries, if we have one:
+// changing current role for upcoming queries, if we have one.
+// Re-applied per request because connections are stateless. Convenience
+// default only, not a security boundary (see comment at set_role above).
 $role = $c['current_role'] ?? null;
 if ($role) {
     if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) pg_fail($pg, 'SET ROLE failed', 403);

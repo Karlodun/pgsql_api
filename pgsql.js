@@ -132,6 +132,10 @@
       return out.data;
     }
 
+    // Sets the role for upcoming queries (SET ROLE, validated by PostgreSQL and
+    // re-applied before each request). A convenience default only, not a security
+    // boundary: arbitrary SQL may contain its own SET ROLE (push-down design).
+    // Pass null to switch back to the login role.
     async setRole(role, opts) {
       const payload = { role: role };
       const out = await this.request("set_role", payload, opts);
