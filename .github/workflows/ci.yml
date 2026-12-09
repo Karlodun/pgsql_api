@@ -61,13 +61,23 @@ jobs:
       - run: node --check pgsql.js
       - run: node tests/client_connid.mjs
 
-  # dormant until the event layer lands: runs automatically once a branch
-  # carrying notifyd/ is tested (pull_request CI evaluates the merge ref)
+  # hashFiles() is not available in job-level if, so a checkout step decides;
+  # dormant on main, active on any branch carrying the event layer's notifyd/
   notifyd:
-    if: ${{ hashFiles('notifyd/Cargo.toml') != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --manifest-path notifyd/Cargo.toml
-      - run: cargo test --manifest-path notifyd/Cargo.toml
+      - id: detect
+        run: |
+          if [ -f notifyd/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Rust
+        if: steps.detect.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: cargo build
+        if: steps.detect.outputs.present == 'true'
+        run: cargo build --manifest-path notifyd/Cargo.toml
+      - name: cargo test
+        if: steps.detect.outputs.present == 'true'
+        run: cargo test --manifest-path notifyd/Cargo.toml
