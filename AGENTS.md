@@ -27,6 +27,11 @@ adding permission logic here changes the design — ask the owner first.
   on failure and maps it conservatively (28→401, 42501→403, 08→502, classes
   53/57/58/XX→500, else 400; see `pg_http_for()`). Do not blanket-classify SQL
   errors; keep the message verbatim and include the SQLSTATE.
+- `pg_run()` **drains every result** of the statement string: the first failing
+  statement fails the request, otherwise the LAST successful result is returned
+  (parity with the sync API). Never read just the first `pg_get_result()` — that
+  swallowed errors of later statements and changed multi-statement outcomes;
+  `tests/sql_semantics.php` guards this (self-skips without a local PostgreSQL).
 - `connect` performs **no role-attribute checks** in PHP: whether a role — superuser
   included — may authenticate is decided by PostgreSQL itself (`pg_hba.conf`,
   profiles, role grants). Owner decision 2026-12-09; do not add PHP-side rejects for

@@ -55,19 +55,43 @@ function pg_http_for(?string $state): int {
 // Run one statement and, on PostgreSQL error, fail with the SQLSTATE-aware status.
 // Uses the async API: a failed pg_query() leaves no result object to read the
 // SQLSTATE from, while pg_send_query() -> pg_get_result() yields one.
+// Multi-statement strings keep the sync API's semantics: every result is drained,
+// the FIRST failing statement fails the request (the server skips the rest), and
+// with no error the LAST successful result is returned — pg_query() also returned
+// only the last one. Reading just the first pg_get_result() would swallow errors
+// of later statements and change multi-statement outcomes.
 function pg_run($pg, string $sql, ?array $params = null) {
     $sent = $params === null ? @pg_send_query($pg, $sql) : @pg_send_query_params($pg, $sql, $params);
     if (!$sent) pg_fail($pg, 'Query failed', 502);
-    $res = @pg_get_result($pg);
-    if ($res === false) pg_fail($pg, 'Query failed', 502); // e.g. connection lost mid-flight
-    $status = pg_result_status($res);
-    if ($status !== PGSQL_TUPLES_OK && $status !== PGSQL_COMMAND_OK) {
-        $state = pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: null;
-        $msg = trim(pg_result_error($res)) ?: pg_last_error($pg) ?: 'Query failed';
-        @pg_close($pg);
-        fail($msg, pg_http_for($state), $state ? ['sqlstate' => $state] : []);
+
+    $effective = null; // last successful result
+    $error = null;     // first failure
+    while (($r = @pg_get_result($pg)) !== false) {
+        $status = pg_result_status($r);
+        if ($status === PGSQL_TUPLES_OK || $status === PGSQL_COMMAND_OK) {
+            if ($effective !== null) pg_free_result($effective);
+            $effective = $r;
+            continue;
+        }
+        if ($error === null) {
+            if ($status === PGSQL_EMPTY_QUERY) {
+                $error = ['state' => null, 'msg' => 'Empty query']; // the sync API failed on these too
+            } else {
+                $error = [
+                    'state' => pg_result_error_field($r, PGSQL_DIAG_SQLSTATE) ?: null,
+                    'msg'   => trim(pg_result_error($r)) ?: pg_last_error($pg) ?: 'Query failed',
+                ];
+            }
+        }
+        pg_free_result($r);
     }
-    return $res;
+
+    if ($error !== null) {
+        @pg_close($pg);
+        fail($error['msg'], pg_http_for($error['state']), $error['state'] ? ['sqlstate' => $error['state']] : []);
+    }
+    if ($effective === null) pg_fail($pg, 'Query failed', 502); // e.g. connection lost mid-flight
+    return $effective;
 }
 
 function random_conn_id(int $len = 4, int $tries = 10): string {
@@ -178,7 +202,10 @@ if ('logout' === $action) {
     // emptied $_SESSION is written back on shutdown, so a mere deletion
     // failure still wipes the stored connections and credentials.
     if (!@session_destroy()) {
-        error_log('pgsql_api: session_destroy failed for session ' . session_id());
+        // The session id is the session key and may still be usable after a
+        // failed deletion — log only a non-reversible fingerprint of it.
+        error_log('pgsql_api: session_destroy failed (session fingerprint '
+            . substr(hash('sha256', (string)session_id()), 0, 12) . ')');
         fail('Session could not be destroyed', 500);
     }
     if (ini_get('session.use_cookies')) {

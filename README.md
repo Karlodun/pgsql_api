@@ -107,6 +107,10 @@ Behavior notes:
   transactions, temp tables, and prepared statements only live within one request.
 - `params` are bound with `pg_query_params` — values never become part of the SQL
   string (booleans → `'t'/'f'`, arrays → JSON, `null` → SQL NULL).
+- Multi-statement strings keep the classic semantics: the first failing statement
+  fails the request (the server skips the rest), otherwise the **last** statement's
+  result is returned — `SELECT 1; SELECT 2` answers `2`, and `SELECT 1; SELECT 1/0`
+  is an error.
 - `set_role` runs `SET ROLE` first; PostgreSQL decides, and only success is stored in
   the session. It is re-applied as a separate statement before every subsequent
   request. This is a **convenience default, not a security boundary** — arbitrary SQL
