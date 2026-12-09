@@ -21,6 +21,12 @@ adding permission logic here changes the design — ask the owner first.
   default, **not** a security boundary (client SQL may contain its own `SET ROLE`).
 - `logout` destroys the **entire** PHP session (all connections, all credentials) and
   clears the cookie. Never weaken it to a per-connection disconnect (owner decision).
+  If `session_destroy()` fails, logout responds 500 and clears nothing — success is
+  only ever reported for a confirmed teardown.
+- Statements run through `pg_run()`, which reads the SQLSTATE from the result even
+  on failure and maps it conservatively (28→401, 42501→403, 08→502, classes
+  53/57/58/XX→500, else 400; see `pg_http_for()`). Do not blanket-classify SQL
+  errors; keep the message verbatim and include the SQLSTATE.
 - `connect` performs **no role-attribute checks** in PHP: whether a role — superuser
   included — may authenticate is decided by PostgreSQL itself (`pg_hba.conf`,
   profiles, role grants). Owner decision 2026-12-09; do not add PHP-side rejects for
@@ -53,12 +59,15 @@ adding permission logic here changes the design — ask the owner first.
 ## Testing
 
 ```bash
-php tests/connect_errors.php
+php tests/connect_errors.php    # connect failures: diagnostics visible, secrets redacted
+php tests/logout_destroy.php    # logout failure semantics
+node tests/client_connid.mjs    # client conn_id routing
 ```
 
-Needs PHP with the `pgsql` extension. It starts a throwaway built-in server; no
-running PostgreSQL is required for this test. For manual end-to-end checks use
-`php -S` plus a database reachable via `pgsql_config.php`.
+All three run without a live PostgreSQL. For manual end-to-end checks use
+`php -S` plus a database reachable via `pgsql_config.php`. Update or add tests in
+the same change when behavior changes — every fix above carries its regression
+test.
 
 ## Documentation
 

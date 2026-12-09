@@ -87,16 +87,19 @@ One endpoint, `POST` with `Content-Type: application/json`:
 ```
 
 Successful responses are `{ "data": ... , "meta": ... }`; errors are
-`{ "error": "...", "details"?: "..." }` with a fitting HTTP status:
+`{ "error": "...", "details"?: "...", "sqlstate"?: "XXXXX" }` with a fitting HTTP
+status. PostgreSQL errors are returned verbatim (the client wrote the SQL); when
+the SQLSTATE is known, it is included and mapped conservatively:
 
 | Status | Meaning |
 |---|---|
-| 400 | Missing/invalid input, or SQL that PostgreSQL rejected |
-| 403 | `SET ROLE` denied by PostgreSQL |
+| 400 | Missing/invalid input, or SQL PostgreSQL rejected (syntax, unknown objects, data/integrity errors) |
+| 401 | PostgreSQL rejected the credentials (SQLSTATE class 28) |
+| 403 | Insufficient privilege (42501), e.g. a denied `SET ROLE` |
 | 404 | Unknown `profile_id` or connection id |
 | 415 | Content-Type is not `application/json` |
-| 500 | Internal failure (e.g. session state) |
-| 502 | Could not connect to PostgreSQL |
+| 500 | Server-side PostgreSQL failure (resources, operator intervention, system, internal) |
+| 502 | Could not connect to PostgreSQL / connection lost (SQLSTATE class 08) |
 
 Behavior notes:
 
@@ -108,12 +111,14 @@ Behavior notes:
   the session. It is re-applied as a separate statement before every subsequent
   request. This is a **convenience default, not a security boundary** — arbitrary SQL
   may contain its own `SET ROLE` (push-down).
-- `logout` destroys the **entire** PHP session server-side — all connections and
-  their credentials — and clears the session cookie. It does not revoke requests
-  already in flight.
 - Query errors return PostgreSQL's message verbatim (the client wrote the SQL).
-  Connection-failure details are sent with 502 unless they would echo the conninfo
-  string or a password; those are dropped and logged server-side instead.
+  Connection-failure details are sent with 502; secrets (passwords, a conninfo
+  string) are redacted from those details **before** they reach the server log or
+  the response — the rest of the diagnostic stays visible.
+- `logout` destroys the **entire** PHP session server-side — all connections and
+  their credentials — and clears the session cookie. If the session handler cannot
+  remove the server-side state, logout responds 500 and clears nothing rather than
+  claiming success. Requests already in flight are not revoked.
 
 ## Security
 
@@ -161,12 +166,15 @@ do the real work:
 ## Testing
 
 ```bash
-php tests/connect_errors.php
+php tests/connect_errors.php    # connect failures: diagnostics visible, secrets redacted (also in the log)
+php tests/logout_destroy.php    # logout must not confirm a session it could not destroy
+node tests/client_connid.mjs    # client connection routing (conn_id per call/pinned)
 ```
 
-Needs PHP with the `pgsql` extension; spins up a throwaway built-in server and checks
-that connect failures keep diagnostics without leaking secrets. For manual testing:
-`php -S 127.0.0.1:8080` in the repo root.
+The PHP tests need the `pgsql` extension and spin up throwaway built-in servers; the
+Node test needs Node 18+. No running PostgreSQL is required. For manual end-to-end
+checks: `php -S 127.0.0.1:8080` in the repo root plus a database reachable via
+`pgsql_config.php`.
 
 ## License
 
