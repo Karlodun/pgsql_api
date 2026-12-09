@@ -1,0 +1,73 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  php:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pgsql
+      - name: Lint
+        run: |
+          php -l pgsql.php
+          php -l pgsql_config.php
+          find tests -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Tests without PostgreSQL
+        run: |
+          php tests/connect_errors.php
+          php tests/logout_destroy.php
+      - name: SQL semantics (service PostgreSQL)
+        env:
+          PGSQL_TEST_HOST: 127.0.0.1
+          PGSQL_TEST_PORT: '5432'
+          PGSQL_TEST_USER: postgres
+          PGSQL_TEST_PASSWORD: postgres
+          PGSQL_TEST_DBNAME: postgres
+        run: php tests/sql_semantics.php
+
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: node --check pgsql.js
+      - run: node tests/client_connid.mjs
+
+  # dormant until the event layer lands: runs automatically once a branch
+  # carrying notifyd/ is tested (pull_request CI evaluates the merge ref)
+  notifyd:
+    if: ${{ hashFiles('notifyd/Cargo.toml') != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path notifyd/Cargo.toml
+      - run: cargo test --manifest-path notifyd/Cargo.toml

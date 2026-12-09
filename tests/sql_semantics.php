@@ -24,9 +24,15 @@ fclose($pick);
 $temp = sys_get_temp_dir() . '/pgsql-sql-semantics-' . bin2hex(random_bytes(4));
 check(mkdir($temp) !== false, "cannot create $temp");
 copy(dirname(__DIR__) . '/pgsql.php', "$temp/pgsql.php");
-// no host → unix socket, no user → OS user (peer auth): the least assumption
-// that still works on any standard local cluster
-file_put_contents("$temp/pgsql_config.php", "<?php\n\$pgsql_profiles = ['local' => ['dbname' => 'postgres']];\n");
+// Local default: no host → unix socket, no user → OS user (peer auth) — the least
+// assumption that still works on any standard local cluster. CI overrides via
+// PGSQL_TEST_* env vars (TCP + password against a service container).
+$profile = ['dbname' => getenv('PGSQL_TEST_DBNAME') ?: 'postgres'];
+foreach (['host' => 'PGSQL_TEST_HOST', 'port' => 'PGSQL_TEST_PORT', 'user' => 'PGSQL_TEST_USER', 'password' => 'PGSQL_TEST_PASSWORD'] as $key => $env) {
+    $v = getenv($env);
+    if ($v !== false && $v !== '') $profile[$key] = $v;
+}
+file_put_contents("$temp/pgsql_config.php", "<?php\n\$pgsql_profiles = ['local' => " . var_export($profile, true) . "];\n");
 
 $server = proc_open(
     [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $temp],
