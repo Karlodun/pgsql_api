@@ -85,6 +85,9 @@ function pg_connection(array $connection, array $profile): mixed
     }
     if (!$pg) {
         $details = is_string($warning) && $warning !== '' ? $warning : null;
+        // Full diagnostics belong in the server log, especially when scrubbing
+        // removes them from the client response below.
+        error_log('pgsql_api: pg_connect failed: ' . ($details ?? 'pg_connect() failed'));
         // Never echo a complete conninfo or a password we know about, including
         // one overridden by a server profile. If in doubt, keep the generic error.
         foreach ([$conninfo, $connection['password'] ?? '', $profile['password'] ?? ''] as $sensitive) {
