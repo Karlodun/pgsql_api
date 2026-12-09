@@ -69,9 +69,32 @@ function pg_connection(array $connection, array $profile): mixed
         $parts[] = $k . '=' . $v;
     }
 
-    // PGSQL_CONNECT_FORCE_NEW: never reuse a cached connection — credentials of this
-    // request must apply, not those of an earlier identical conninfo string.
-    if (!$pg = @pg_connect(implode(' ', $parts), PGSQL_CONNECT_FORCE_NEW)) fail('Could not connect to database', 502, ['details' => pg_last_error() ?: 'pg_connect() failed']);
+    // Capture the warning from this attempt: there is no connection object for
+    // pg_last_error() when pg_connect() fails, and a default connection could be stale.
+    $warning = null;
+    $conninfo = implode(' ', $parts);
+    set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
+        if ($severity !== E_WARNING) return false;
+        $warning = $message;
+        return true;
+    }, E_WARNING);
+    try {
+        $pg = pg_connect($conninfo, PGSQL_CONNECT_FORCE_NEW);
+    } finally {
+        restore_error_handler();
+    }
+    if (!$pg) {
+        $details = is_string($warning) && $warning !== '' ? $warning : null;
+        // Never echo a complete conninfo or a password we know about, including
+        // one overridden by a server profile. If in doubt, keep the generic error.
+        foreach ([$conninfo, $connection['password'] ?? '', $profile['password'] ?? ''] as $sensitive) {
+            if (is_string($sensitive) && $sensitive !== '' && $details !== null && str_contains($details, $sensitive)) {
+                $details = null;
+                break;
+            }
+        }
+        fail('Could not connect to database', 502, $details === null ? [] : ['details' => $details]);
+    }
     return $pg;
 }
 
