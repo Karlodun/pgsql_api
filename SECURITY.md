@@ -135,8 +135,12 @@ tmpfs), production must be checked explicitly:
   profile password, `password=` patterns) are redacted **before** the message
   reaches the server log or the response (issue #13). The log is asserted in tests.
 - `logout` reports success only for a confirmed session teardown; destroy failure
-  responds 500 and clears nothing (issue #11 follow-up). Requests already in flight
-  are not revoked — documented limitation.
+  responds 500 and clears nothing — the stored credentials then remain in place,
+  since they sit behind the same permission gate as the failed deletion (issue #11
+  follow-up; verified in `tests/logout_destroy.php`). Requests already in flight
+  are not revoked — documented limitation. Failure log entries carry a SHA-256
+  fingerprint of the session id, captured before the destroy attempt (PHP clears
+  the id even on failure).
 - The session id is regenerated at the first successful `connect`; connection ids
   are short random tokens used only within the authenticated session.
 

@@ -21,8 +21,10 @@ adding permission logic here changes the design — ask the owner first.
   default, **not** a security boundary (client SQL may contain its own `SET ROLE`).
 - `logout` destroys the **entire** PHP session (all connections, all credentials) and
   clears the cookie. Never weaken it to a per-connection disconnect (owner decision).
-  If `session_destroy()` fails, logout responds 500 and clears nothing — success is
-  only ever reported for a confirmed teardown.
+  If `session_destroy()` fails, logout responds 500 and clears nothing — the
+  credentials may remain in place (same permission gate), and success is only ever
+  reported for a confirmed teardown. Capture the session id **before** the destroy
+  attempt for the log fingerprint: PHP clears it even on failure.
 - Statements run through `pg_run()`, which reads the SQLSTATE from the result even
   on failure and maps it conservatively (28→401, 42501→403, 08→502, classes
   53/57/58/XX→500, else 400; see `pg_http_for()`). Do not blanket-classify SQL

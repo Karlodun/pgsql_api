@@ -196,16 +196,20 @@ if ('get_profiles' === $action) {
 // - the PHP session is expected to be owned by pgsql_api; if it were shared with
 //   other applications on the same host, they would be logged out as well.
 if ('logout' === $action) {
+    // Capture the id BEFORE the destroy attempt: PHP clears it even when the
+    // deletion fails, and the id is the only handle for matching the failure
+    // in the log (as a non-reversible fingerprint).
+    $sid = session_id();
     $_SESSION = [];
-    // If the handler cannot remove the server-side state, an old cookie could
-    // keep working: refuse to confirm a logout that did not happen. The
-    // emptied $_SESSION is written back on shutdown, so a mere deletion
-    // failure still wipes the stored connections and credentials.
     if (!@session_destroy()) {
-        // The session id is the session key and may still be usable after a
-        // failed deletion — log only a non-reversible fingerprint of it.
+        // A failed deletion leaves the stored credentials in place and the
+        // session potentially usable with the still-valid cookie: report the
+        // failure instead of confirming a logout that did not happen. A
+        // write-back of the emptied data cannot help — it hits the same
+        // permission gate that blocked the deletion (verified: the session
+        // file survives unchanged after a failed destroy, even at shutdown).
         error_log('pgsql_api: session_destroy failed (session fingerprint '
-            . substr(hash('sha256', (string)session_id()), 0, 12) . ')');
+            . substr(hash('sha256', (string)$sid), 0, 12) . ')');
         fail('Session could not be destroyed', 500);
     }
     if (ini_get('session.use_cookies')) {
