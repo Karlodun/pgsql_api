@@ -7,6 +7,11 @@ session_set_cookie_params([
     'samesite' => 'Strict',
 ]);
 
+// Reject session ids supplied by the request: PHP generates its own, an id from
+// a request only ever resumes an already initialized session (session fixation
+// hardening; login additionally regenerates the id at first connect).
+ini_set('session.use_strict_mode', '1');
+
 session_start();
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
