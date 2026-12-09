@@ -1,91 +1,151 @@
 # pgsql_api
 
-A lightweight JavaScript API that enables web applications to connect to a PostgreSQL database via a PHP webserver. It leverages PostgreSQL for authentication, authorization, and access control.
-JS > AJAX > PostgreSQL api.
-## Features
+A lightweight JavaScript API for PostgreSQL: a browser client talks to a single PHP
+endpoint, which connects to PostgreSQL per request.
 
-- Simplified interaction with PostgreSQL from web applications
-- Secure communication via a PHP backend
-- Uses PostgreSQL for authentication and access control
+```
+JS (pgsql.js)  >  AJAX  >  PHP (pgsql.php)  >  PostgreSQL
+```
 
-## Prerequisites
+**Push-down design:** PostgreSQL owns authentication, authorization, and data access.
+The API deliberately transports arbitrary SQL — there is no parallel permission layer
+in PHP. PostgreSQL decides what a client may do. See [Security](#security).
 
-- A webserver with PHP support
-- PostgreSQL database configured and accessible
-- Proper CORS configuration for cross-origin requests (if applicable)
+## Files
 
-## Installation
+| File | Purpose |
+|---|---|
+| `pgsql.php` | The PHP endpoint (no framework, no dependencies) |
+| `pgsql.js` | Browser client (`Pgsql` class, no build step) |
+| `pgsql_config.php` | Connection profiles |
+| `tests/connect_errors.php` | HTTP test for connection-failure handling |
 
-1. Clone the repository:
+## Setup
+
+1. Serve `pgsql.php` with a PHP web server (PHP 8+, `pgsql` extension, HTTPS — the
+   session cookie is `Secure`-only).
+2. Define your connection profiles in `pgsql_config.php`.
+3. Include `pgsql.js` in your page.
+
+```html
+<script src="pgsql.js"></script>
+```
+
+The client finds `pgsql.php` next to its own `<script src>` location; override with
+`new Pgsql({ baseUrl: ... })`.
+
+### Profiles (`pgsql_config.php`)
+
+A profile may set any PostgreSQL conninfo key — e.g. `service`, `host`, `hostaddr`,
+`port`, `dbname`, `user`, `password`, `sslmode`, `connect_timeout`, `options`,
+`application_name`. Anything a profile omits can be supplied per connect call by the
+client (typically `user` and `password`); profile values win over client values.
+Omitting `host` uses the Unix socket (e.g. peer auth).
+
+```php
+<?php
+$pgsql_profiles = [
+    'dev_local' => [
+        'host' => 'localhost',
+        'dbname' => 'dev',
+        'port' => 5432,
+        'class' => 'dev',                       // optional display fields:
+        'description' => 'Localhost dev db',    // name, class, description
+    ],
+];
+```
+
+## Client API (`pgsql.js`)
+
+```js
+const db = new Pgsql();                       // or createPgsql()
+await db.connect('dev_local', user, password); // returns {conn_id, session_user, current_role}
+const res = await db.query('select * from t where id = $1', { params: [42] });
+await db.setRole('reporting_role');            // null switches back to the login role
+const roles = await db.listRoles();            // {all_roles: [...], current_roles: [...]}
+const profiles = await db.getProfiles();
+await db.logout();
+```
+
+- The first `connect()` becomes the default connection; pass `conn_id` to address
+  others (`query(sql, { connId })`, `connect(profile, user, pw, { connId })`).
+- `connect()` pins the returned `conn_id` client-side; `logout()` clears it.
+- Errors throw with `e.status` (HTTP code) and `e.payload` (server body).
+- `opts.signal` (AbortSignal) is forwarded to `fetch()` on every call.
+
+## Server actions (HTTP contract)
+
+One endpoint, `POST` with `Content-Type: application/json`:
+
+```json
+{"action": "get_profiles"}
+{"action": "connect", "profile_id": "dev_local", "credentials": {"user": "...", "password": "..."}}
+{"action": "set_role", "role": "some_role"}
+{"action": "list_roles"}
+{"action": "query", "sql": "select * from t where id = $1", "params": [42]}
+{"action": "logout"}
+```
+
+Successful responses are `{ "data": ... , "meta": ... }`; errors are
+`{ "error": "...", "details"?: "..." }` with a fitting HTTP status:
+
+| Status | Meaning |
+|---|---|
+| 400 | Missing/invalid input, or SQL that PostgreSQL rejected |
+| 403 | `SET ROLE` denied by PostgreSQL |
+| 404 | Unknown `profile_id` or connection id |
+| 415 | Content-Type is not `application/json` |
+| 500 | Internal failure (e.g. session state) |
+| 502 | Could not connect to PostgreSQL |
+
+Behavior notes:
+
+- Connections are **stateless**: opened per request, closed afterwards. Therefore
+  transactions, temp tables, and prepared statements only live within one request.
+- `params` are bound with `pg_query_params` — values never become part of the SQL
+  string (booleans → `'t'/'f'`, arrays → JSON, `null` → SQL NULL).
+- `set_role` runs `SET ROLE` first; PostgreSQL decides, and only success is stored in
+  the session. It is re-applied as a separate statement before every subsequent
+  request. This is a **convenience default, not a security boundary** — arbitrary SQL
+  may contain its own `SET ROLE` (push-down).
+- `logout` destroys the **entire** PHP session server-side — all connections and
+  their credentials — and clears the session cookie. It does not revoke requests
+  already in flight.
+- Query errors return PostgreSQL's message verbatim (the client wrote the SQL).
+  Connection-failure details are sent with 502 unless they would echo the conninfo
+  string or a password; those are dropped and logged server-side instead.
+
+## Security
+
+The design accepts a clear trade-off — understand it before deploying:
+
+- **Anyone who reaches the endpoint may send any SQL.** GRANTs and RLS are your only
+  real boundaries; treat the PHP layer as authentication plumbing, not as an
+  application firewall. Never connect roles with `superuser` or
+  `pg_execute_server_program` through this API from untrusted networks.
+- Database credentials are stored **in plaintext in the PHP session** (deliberate
+  owner decision, tracked in issue #11). Protect session storage: dedicated
+  `session.save_path`, restrictive file permissions, short session lifetime, and
+  include session files in your threat model for backups.
+- CSRF: only `application/json` bodies are accepted and cookies are `SameSite=Strict`,
+  so cross-site pages cannot drive the API. The session id is regenerated on the first
+  successful `connect` (fixation).
+- **Rate limiting belongs outside PHP**: a stateless PHP counter is per-session and
+  bypassable. Use your reverse proxy (`limit_req`) and/or PostgreSQL-side measures
+  (`auth_delay`, fail2ban on connection logs).
+- `pgsql.php` expects to own the PHP session; other apps on the same host would share
+  (and be logged out by) `logout`.
+
+## Testing
 
 ```bash
-git clone https://github.com/Karlodun/pgsql_api.git
+php tests/connect_errors.php
 ```
-Configure your PHP webserver to serve pgsql_api.php. Ensure the PostgreSQL credentials are managed securely on the server.
 
-Include the pg_sql.js file in your web application.
+Needs PHP with the `pgsql` extension; spins up a throwaway built-in server and checks
+that connect failures keep diagnostics without leaking secrets. For manual testing:
+`php -S 127.0.0.1:8080` in the repo root.
 
-# Configuration
-Backend (PHP)
+## License
 
-Update the pgsql_api.php script with the following:
-
-    PostgreSQL connection settings (e.g., hostname, port, database name)
-    Ensure proper security for handling incoming credentials and queries.
-
-Frontend (JavaScript)
-
-Include the pg_sql.js file in your HTML:
-
-<script>
-  // Set the API server path
-  window.SERVER_PATH = 'https://your-php-server.com';
-</script>
-<script src="pg_sql.js"></script>
-
-Usage
-
-Call the executeSQL function to interact with the PostgreSQL database:
-
-pg_sql(
-  'SELECT * FROM users', 
-  (response) => {
-    console.log('Query result:', response);
-  },
-  (error) => {
-    console.error('Error:', error);
-  }
-);
-
-Parameters
-
-    query: The SQL query string to execute.
-    onSuccess(response): Callback function to handle successful responses.
-    onError(error): Callback function to handle errors.
-
-Example Response
-
-[
-  { "id": 1, "username": "johndoe" },
-  { "id": 2, "username": "janedoe" }
-]
-
-Security Considerations
-
-    Always validate and sanitize user inputs on the server to prevent SQL injection.
-    Use HTTPS to secure communication between the client and the server.
-    Do not expose sensitive database connection details in the frontend.
-
-License
-
-This project is licensed under the MIT License.
-
-
----
-
-### Summary of Changes:
-1. The hardcoded path was replaced with a dynamic global variable (`window.SERVER_PATH`).
-2. Updated documentation explains how to configure both the backend and frontend properly.
-3. Included a security section in the `README.md` to emphasize best practices.
-
-Created with Support of ChatGPT
+MIT

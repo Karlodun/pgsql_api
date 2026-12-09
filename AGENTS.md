@@ -1,0 +1,71 @@
+# AGENTS.md — Guidance for AI tools working on pgsql_api
+
+## What this project is
+
+One PHP endpoint (`pgsql.php`) plus one browser client (`pgsql.js`). JavaScript >
+AJAX > PHP > PostgreSQL. No framework, no build step, no dependencies.
+
+**Push-down design — do not "fix" it:** PostgreSQL owns authentication,
+authorization, and data access. The API deliberately transports arbitrary SQL; there
+is no parallel ACL or validation layer in PHP. That is a decision, not an omission
+(its consequences are documented in the README and issue #15). Restricting SQL or
+adding permission logic here changes the design — ask the owner first.
+
+## Architecture facts (keep them true)
+
+- Connection parameters live in the PHP session; actual DB connections are
+  **stateless** — opened per request, closed afterwards. Consequences: no
+  cross-request transactions, no cross-request temp tables.
+- `set_role` is validated with a real `SET ROLE`, then stored in the session and
+  re-applied before every request as a separate statement. It is a convenience
+  default, **not** a security boundary (client SQL may contain its own `SET ROLE`).
+- `logout` destroys the **entire** PHP session (all connections, all credentials) and
+  clears the cookie. Never weaken it to a per-connection disconnect (owner decision).
+- Credentials are stored in plaintext in the PHP session **by owner decision**
+  (issue #11 is deliberately open). Do not add encryption on the same host as a
+  "fix" without asking.
+- Query errors are returned verbatim to the client (the client wrote the SQL);
+  `pg_connect` diagnostics are scrubbed for secrets and logged server-side.
+- Errors use `fail()` / `pg_fail()` with proper HTTP status codes (see README).
+- Only `application/json` bodies are accepted (CSRF); the session id is regenerated
+  on first successful connect.
+
+## Server actions (the whole contract)
+
+`get_profiles`, `connect`, `set_role`, `list_roles`, `query` (with `params` for
+`pg_query_params`), `logout`.
+
+## Code style
+
+- Match the surrounding code: minimal, procedural, inline comments explain *why*.
+  This project favors small flat scripts over structure for its own sake — apply
+  SOLID/modularity where it serves readability, don't introduce classes and layers
+  per checklist.
+- PHP 8+, `declare(strict_types=1)`; client is plain ES6+.
+- Respect existing behavior: changes must stay backward-compatible for old configs
+  and old client calls unless the owner agrees otherwise.
+- If an error is identified, fix it before adding features.
+
+## Testing
+
+```bash
+php tests/connect_errors.php
+```
+
+Needs PHP with the `pgsql` extension. It starts a throwaway built-in server; no
+running PostgreSQL is required for this test. For manual end-to-end checks use
+`php -S` plus a database reachable via `pgsql_config.php`.
+
+## Documentation
+
+`README.md` is the single source of truth for users. When a change alters behavior,
+update the README in the same change. This file (AGENTS.md) is for AI contributors;
+keep it consistent with the code.
+
+## Open threads
+
+- Issue #11 (plaintext credentials in session): open by owner decision.
+- Issues #15/#16: security model documentation / docs consistency.
+- PR #9 (`feature/event-layer`): unmerged; its pgsql.php fixes are already in main,
+  the Rust daemon (`notifyd/`) has never been compiled — needs `cargo build && cargo
+  test` before any merge.
