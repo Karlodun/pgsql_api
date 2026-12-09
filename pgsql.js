@@ -148,8 +148,11 @@
     }
 
     async query(sql, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
       const payload = { sql: String(sql) };
-      const out = await this.request("query", payload, opts);
+      // opts.params: optional array for $1, $2, ... placeholders (server uses pg_query_params)
+      if (Array.isArray(o.params)) payload.params = o.params;
+      const out = await this.request("query", payload, o);
       return out; // {data, meta}
     }
   }

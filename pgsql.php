@@ -189,8 +189,17 @@ if ('list_roles' === $action) {
 } 
 
 if ('query' === $action) {
-    $res = @pg_query($pg, $in['sql']);
-    if (!$res) j(['error' => pg_last_error($pg) ?: 'Query failed']);
+    if (!isset($in['sql']) || !is_string($in['sql'])) fail('Missing sql');
+
+    // params: optional list for $1, $2, ... placeholders — values never become part of the SQL string
+    if (isset($in['params'])) {
+        if (!is_array($in['params']) || !array_is_list($in['params'])) fail('params must be an array');
+        $params = array_map(fn($v) => is_bool($v) ? ($v ? 't' : 'f') : (is_array($v) ? json_encode($v) : $v), $in['params']);
+        $res = @pg_query_params($pg, $in['sql'], $params);
+    } else {
+        $res = @pg_query($pg, $in['sql']);
+    }
+    if (!$res) pg_fail($pg, 'Query failed');
 
     $rows = pg_fetch_all($res);
     $meta = ['affected_rows' => pg_affected_rows($res)];
