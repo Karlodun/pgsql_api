@@ -18,6 +18,12 @@ header('Cache-Control: no-store');
 
 require_once __DIR__ . '/pgsql_config.php';
 
+// Event layer settings (optional, see docs/EVENTS.md). Old configs without them keep working.
+$pgsql_events = ($pgsql_events ?? []) + [
+    'secret' => getenv('PGSQL_EVENT_SECRET') ?: null, // shared HMAC secret with notifyd
+    'ttl'    => 300,                                  // token lifetime, seconds
+];
+
 $_SESSION['connections'] ??= [];
 $_SESSION['default_connection'] ??= null;
 
@@ -50,6 +56,10 @@ function pg_http_for(?string $state): int {
     $c = $state[0];
     if ($c === '5' || $c === 'X') return 500;       // server-side: resources (53), operator (57), system (58), internal (XX)
     return 400;                                     // syntax, undefined objects, data/integrity — the client's SQL
+}
+
+function b64url(string $s): string {
+    return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
 }
 
 // Run one statement and, on PostgreSQL error, fail with the SQLSTATE-aware status.
@@ -334,4 +344,30 @@ if ('query' === $action) {
     j(['data' => $rows ?: [], 'meta' => $meta]);
 }
 
+// Token for the event daemon (notifyd). What the client may see is decided by
+// the database: notify.claims() runs under the user's current role.
+if ('event_token' === $action) {
+    if (empty($pgsql_events['secret'])) { @pg_close($pg); fail('Event layer is not configured', 501); }
+    if (empty($p['events_url'])) { @pg_close($pg); fail('Profile has no events_url', 501); }
+
+    $row = pg_fetch_assoc(pg_run($pg, 'select session_user as sub, current_user as role, notify.claims()::text as claims')) ?: [];
+    @pg_close($pg);
+
+    $now = time();
+    $claims = [
+        'aud'    => $p['events_aud'] ?? $c['profile_id'],
+        'sub'    => $row['sub'],
+        'role'   => $row['role'],
+        'topics' => json_decode($row['claims'] ?? null, true) ?: new stdClass(),
+        'iat'    => $now,
+        'exp'    => $now + (int)$pgsql_events['ttl'],
+    ];
+    $head = b64url(json_encode(['alg' => 'HS256', 'typ' => 'JWT']));
+    $body = b64url(json_encode($claims, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    $sig  = b64url(hash_hmac('sha256', "$head.$body", $pgsql_events['secret'], true));
+
+    j(['data' => ['token' => "$head.$body.$sig", 'url' => $p['events_url'], 'exp' => $claims['exp']]]);
+}
+
+@pg_close($pg);
 fail('Invalid action: ' . $action);

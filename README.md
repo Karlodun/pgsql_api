@@ -124,6 +124,25 @@ Behavior notes:
   remove the server-side state, logout responds 500 and clears nothing rather than
   claiming success. Requests already in flight are not revoked.
 
+## Events (near real-time updates)
+
+Change notifications for many clients without keeping database connections open:
+a registry table (`notify.registry`), a change log (`notify.event`) filled by a
+generic trigger, and `notifyd`, a small Rust daemon with one `LISTEN` connection.
+Clients poll it every ~30 s and can keep an SSE stream open for instant hints,
+then re-read the data through `pgsql.php` with their own role — RLS stays in
+charge.
+
+```js
+const feed = db.events({ onEvents: evs => ..., onReset: () => reloadAll() });
+await feed.start();
+```
+
+Requires `sql/notify.sql` on the database, a running `notifyd`, and a profile with
+`events_url` (+ `PGSQL_EVENT_SECRET` on the PHP side; `event_token` responds 501
+until both are in place). See [docs/EVENTS.md](docs/EVENTS.md) (Russian) —
+requirements, design, API contract, deployment.
+
 ## Security
 
 pgsql_api extends PostgreSQL's own authentication surface to the browser; the PHP
