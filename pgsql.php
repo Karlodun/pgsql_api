@@ -168,7 +168,14 @@ if ('get_profiles' === $action) {
 //   other applications on the same host, they would be logged out as well.
 if ('logout' === $action) {
     $_SESSION = [];
-    @session_destroy();
+    // If the handler cannot remove the server-side state, an old cookie could
+    // keep working: refuse to confirm a logout that did not happen. The
+    // emptied $_SESSION is written back on shutdown, so a mere deletion
+    // failure still wipes the stored connections and credentials.
+    if (!@session_destroy()) {
+        error_log('pgsql_api: session_destroy failed for session ' . session_id());
+        fail('Session could not be destroyed', 500);
+    }
     if (ini_get('session.use_cookies')) {
         $cp = session_get_cookie_params();
         setcookie(session_name(), '', [
