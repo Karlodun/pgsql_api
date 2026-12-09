@@ -100,6 +100,31 @@ if ('get_profiles' === $action) {
     j(['data' => $out]);
 }
 
+// Full logout: destroys the whole PHP session server-side — including every stored
+// connection and its credentials — and clears the session cookie. By owner decision
+// logout is a complete session teardown, not a per-connection disconnect.
+// Notes:
+// - requests already in flight have read the session earlier and run to completion
+//   under the credentials they started with; they are not revoked by logout.
+// - the PHP session is expected to be owned by pgsql_api; if it were shared with
+//   other applications on the same host, they would be logged out as well.
+if ('logout' === $action) {
+    $_SESSION = [];
+    @session_destroy();
+    if (ini_get('session.use_cookies')) {
+        $cp = session_get_cookie_params();
+        setcookie(session_name(), '', [
+            'expires'  => time() - 42000,
+            'path'     => $cp['path'],
+            'domain'   => $cp['domain'],
+            'secure'   => $cp['secure'],
+            'httponly' => $cp['httponly'],
+            'samesite' => $cp['samesite'],
+        ]);
+    }
+    j(['data' => ['logout' => true]]);
+}
+
 if ('connect' === $action) {
     if (!isset($in['profile_id']) || !is_string($in['profile_id'])) fail('Missing profile_id');
     $in['conn_id'] ??= random_conn_id(4);

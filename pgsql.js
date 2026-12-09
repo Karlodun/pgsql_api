@@ -138,6 +138,15 @@
       return out.data;
     }
 
+    // Destroys the whole server-side session (all connections incl. credentials)
+    // and clears the pinned connection id. After a confirmed logout, further
+    // requests fail until a new connect().
+    async logout(opts) {
+      const out = await this.request("logout", {}, opts);
+      this.connId = null;
+      return out.data;
+    }
+
     async listRoles(opts) {
       const out = await this.request("list_roles", {}, opts);
       // backend returns JSON string (from json_build_object) or an object depending on pg behavior
