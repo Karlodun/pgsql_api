@@ -149,19 +149,24 @@ if (!is_array($p)) fail('Unknown profile_id: ' . ($c['profile_id'] ?? ''), 404);
 if ('set_role' !== $action) session_write_close();
 
 $pg = pg_connection($c, $p);
-// if needed we can supply different current role to act from:
+
+// Switching the current role. PostgreSQL decides whether the switch is allowed;
+// it is checked with SET ROLE right now and only then stored in the session,
+// so upcoming queries actually run under this role.
 if ('set_role' === $action) {
-    $c['current_role'] = $in['role']; // let it explode if missing, postgres will return an error.
+    if (!array_key_exists('role', $in)) fail('Missing role');
+    $role = $in['role'] ?? $c['session_user']; // null = back to the login role
+    if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) pg_fail($pg, 'SET ROLE failed', 403);
+    $_SESSION['connections'][$conn_id]['current_role'] = (string)$role;
+    session_write_close();
     @pg_close($pg);
-    j(['data' => ['current_role' => $in['role']]]);
+    j(['data' => ['current_role' => (string)$role]]);
 }
 
 // changing current role for upcoming queries, if we have one:
 $role = $c['current_role'] ?? null;
 if ($role) {
-    if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) {
-        j(['error' => pg_last_error($pg) ?: 'SET ROLE failed']);
-    }
+    if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) pg_fail($pg, 'SET ROLE failed', 403);
 }
 
 if ('list_roles' === $action) {
