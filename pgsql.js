@@ -80,8 +80,12 @@
       // Build request body
       const body = { action, ...p };
 
-      // When caller did not pass conn_id, we may use pinned this.connId
-      if (!("conn_id" in body) && this.connId) body.conn_id = this.connId;
+      // Address a connection: explicit conn_id in the payload wins, then the
+      // per-call opts.connId, then the instance-pinned this.connId.
+      if (!("conn_id" in body)) {
+        const connId = o.connId != null ? o.connId : this.connId;
+        if (connId != null) body.conn_id = connId;
+      }
 
       const resp = await fetch(this.baseUrl, {
         method: "POST",
