@@ -117,19 +117,18 @@ function pg_connection(array $connection, array $profile): mixed
         restore_error_handler();
     }
     if (!$pg) {
-        $details = is_string($warning) && $warning !== '' ? $warning : null;
-        // Full diagnostics belong in the server log, especially when scrubbing
-        // removes them from the client response below.
-        error_log('pgsql_api: pg_connect failed: ' . ($details ?? 'pg_connect() failed'));
-        // Never echo a complete conninfo or a password we know about, including
-        // one overridden by a server profile. If in doubt, keep the generic error.
-        foreach ([$conninfo, $connection['password'] ?? '', $profile['password'] ?? ''] as $sensitive) {
-            if (is_string($sensitive) && $sensitive !== '' && $details !== null && str_contains($details, $sensitive)) {
-                $details = null;
-                break;
-            }
+        $details = is_string($warning) && $warning !== '' ? $warning : 'pg_connect() failed';
+        // Redact every secret we know about BEFORE the message reaches the log
+        // or the client. The diagnostic itself stays visible (maintainer
+        // decision on issue #13: do not replace it with a generic error) —
+        // only the secret substrings are masked.
+        foreach ([$connection['password'] ?? '', $profile['password'] ?? ''] as $secret) {
+            if (is_string($secret) && $secret !== '') $details = str_replace($secret, '[redacted]', $details);
         }
-        fail('Could not connect to database', 502, $details === null ? [] : ['details' => $details]);
+        // an echoed conninfo string carries password=... as well
+        $details = preg_replace("/password=(?:'[^']*'|[^'\s]*)/", 'password=[redacted]', $details) ?? $details;
+        error_log('pgsql_api: pg_connect failed: ' . $details);
+        fail('Could not connect to database', 502, ['details' => $details]);
     }
     return $pg;
 }

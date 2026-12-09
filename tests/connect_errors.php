@@ -1,7 +1,8 @@
 #!/usr/bin/env php
 <?php
 // Exercises connection failure responses via PHP's built-in HTTP server:
-// diagnostics stay visible, secrets never do. Run: php tests/connect_errors.php
+// diagnostics stay visible (client response AND server log), secrets never do.
+// Run: php tests/connect_errors.php
 
 declare(strict_types=1);
 
@@ -36,7 +37,7 @@ PHP);
 
 $server = proc_open(
     [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $temp],
-    [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+    [1 => ['file', '/dev/null', 'w'], 2 => ['file', "$temp/server.log", 'w']],
     $pipes
 );
 check(is_resource($server), 'cannot start the PHP built-in server');
@@ -84,14 +85,27 @@ try {
         "profile 'missing': diagnostics lost");
     check(!str_contains(json_encode($result), 'synthetic_password'), "profile 'missing': password leaked");
 
-    // profile secrets and client-supplied secrets are scrubbed: details are dropped entirely
+    // profile and client secrets are redacted from the details — the rest of
+    // the diagnostic survives (no wholesale generic replacement)
     foreach ([['hidden', 'CLIENT_OVERRIDE', 'PROFILE_SECRET'], ['client_secret', 'CLIENT_SECRET', 'CLIENT_SECRET']] as [$profile, $password, $secret]) {
         [$status, $result] = request($port, $profile, $password);
         check($status === 502, "profile '$profile': expected 502, got $status");
         check(($result['error'] ?? null) === 'Could not connect to database', "profile '$profile': unexpected error body");
-        check(!str_contains(json_encode($result), $secret), "profile '$profile': secret leaked");
-        check(!isset($result['details']), "profile '$profile': scrubbed details were sent");
+        check(isset($result['details']) && str_contains($result['details'], '[redacted]'),
+            "profile '$profile': secret was not redacted in the response");
+        check(!str_contains(json_encode($result), $secret), "profile '$profile': secret leaked in the response");
     }
+
+    // give error_log() a moment to land, then audit the server log
+    usleep(100000);
+    $log = file_get_contents("$temp/server.log") ?: '';
+    check($log !== '', 'server log is empty — error_log() output was not captured');
+    check(str_contains($log, 'pgsql_api: pg_connect failed'), 'connect failures were not logged');
+    foreach (['synthetic_password', 'CLIENT_OVERRIDE', 'PROFILE_SECRET', 'CLIENT_SECRET'] as $leak) {
+        check(!str_contains($log, $leak), "server log contains the secret '$leak'");
+    }
+    check(str_contains($log, '[redacted]'), 'server log shows the redaction marker');
+    check(str_contains($log, 'pgsql-test-missing-socket'), 'server log lost the harmless diagnostics');
 
     echo "connection error HTTP tests passed\n";
 } finally {
