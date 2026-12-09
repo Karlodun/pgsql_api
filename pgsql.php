@@ -32,6 +32,39 @@ function pg_fail($pg, string $fallback, int $http = 400): void {
     fail($e, $http);
 }
 
+// Map an SQLSTATE to an HTTP status. Deliberately conservative: only codes we
+// understand get special treatment, everything else counts as the client's
+// input problem — the SQL is the client's by design. This is an aid, not a
+// complete taxonomy (agreed in issue #12: keep PostgreSQL errors transparent
+// and do not blanket-classify them).
+function pg_http_for(?string $state): int {
+    if ($state === null || strlen($state) < 2) return 400;
+    if (substr($state, 0, 2) === '28') return 401;  // invalid authorization specification / password
+    if ($state === '42501') return 403;             // insufficient_privilege
+    if (substr($state, 0, 2) === '08') return 502;  // connection exception — database went away
+    $c = $state[0];
+    if ($c === '5' || $c === 'X') return 500;       // server-side: resources (53), operator (57), system (58), internal (XX)
+    return 400;                                     // syntax, undefined objects, data/integrity — the client's SQL
+}
+
+// Run one statement and, on PostgreSQL error, fail with the SQLSTATE-aware status.
+// Uses the async API: a failed pg_query() leaves no result object to read the
+// SQLSTATE from, while pg_send_query() -> pg_get_result() yields one.
+function pg_run($pg, string $sql, ?array $params = null) {
+    $sent = $params === null ? @pg_send_query($pg, $sql) : @pg_send_query_params($pg, $sql, $params);
+    if (!$sent) pg_fail($pg, 'Query failed', 502);
+    $res = @pg_get_result($pg);
+    if ($res === false) pg_fail($pg, 'Query failed', 502); // e.g. connection lost mid-flight
+    $status = pg_result_status($res);
+    if ($status !== PGSQL_TUPLES_OK && $status !== PGSQL_COMMAND_OK) {
+        $state = pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: null;
+        $msg = trim(pg_result_error($res)) ?: pg_last_error($pg) ?: 'Query failed';
+        @pg_close($pg);
+        fail($msg, pg_http_for($state), $state ? ['sqlstate' => $state] : []);
+    }
+    return $res;
+}
+
 function random_conn_id(int $len = 4, int $tries = 10): string {
     // Human-friendly, URL-safe alphabet (no 0/O, no I/l/1)
     $alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz_';
@@ -164,7 +197,7 @@ if ('connect' === $action) {
 
     $pg = pg_connection($c, $p);
 
-    if (!$res_dbrole = @pg_query($pg, "select session_user, current_role")) pg_fail($pg, 'Could not obtain session and current user', 502);
+    $res_dbrole = pg_run($pg, "select session_user, current_role");
 
     $val_dbrole = pg_fetch_assoc($res_dbrole) ?: []; pg_free_result($res_dbrole);
 
@@ -209,7 +242,8 @@ $pg = pg_connection($c, $p);
 if ('set_role' === $action) {
     if (!array_key_exists('role', $in)) fail('Missing role');
     $role = $in['role'] ?? $c['session_user']; // null = back to the login role
-    if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) pg_fail($pg, 'SET ROLE failed', 403);
+    // insufficient_privilege (42501) -> 403, an unknown role name (22023) -> 400
+    pg_run($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role));
     $_SESSION['connections'][$conn_id]['current_role'] = (string)$role;
     session_write_close();
     @pg_close($pg);
@@ -221,11 +255,11 @@ if ('set_role' === $action) {
 // default only, not a security boundary (see comment at set_role above).
 $role = $c['current_role'] ?? null;
 if ($role) {
-    if (!@pg_query($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role))) pg_fail($pg, 'SET ROLE failed', 403);
+    pg_run($pg, 'SET ROLE ' . pg_escape_identifier($pg, (string)$role));
 }
 
 if ('list_roles' === $action) {
-    $res = @pg_query($pg, "
+    $res = pg_run($pg, "
         SELECT json_build_object(
             'all_roles',
                 json_agg(r.rolname ORDER BY r.rolname)
@@ -236,7 +270,6 @@ if ('list_roles' === $action) {
         ) AS roles
         FROM pg_roles r
     ");
-    if (!$res) pg_fail($pg, 'Query failed', 500); // fixed internal SQL, failure is server-side
 
     $row = pg_fetch_assoc($res);
     @pg_close($pg);
@@ -250,11 +283,10 @@ if ('query' === $action) {
     if (isset($in['params'])) {
         if (!is_array($in['params']) || !array_is_list($in['params'])) fail('params must be an array');
         $params = array_map(fn($v) => is_bool($v) ? ($v ? 't' : 'f') : (is_array($v) ? json_encode($v) : $v), $in['params']);
-        $res = @pg_query_params($pg, $in['sql'], $params);
+        $res = pg_run($pg, $in['sql'], $params);
     } else {
-        $res = @pg_query($pg, $in['sql']);
+        $res = pg_run($pg, $in['sql']);
     }
-    if (!$res) pg_fail($pg, 'Query failed');
 
     $rows = pg_fetch_all($res);
     $meta = ['affected_rows' => pg_affected_rows($res)];
