@@ -128,6 +128,13 @@ Behavior notes:
   fails the request (the server skips the rest), otherwise the **last** statement's
   result is returned — `SELECT 1; SELECT 2` answers `2`, and `SELECT 1; SELECT 1/0`
   is an error.
+- `COPY ... TO STDOUT` / `FROM STDIN` are not supported (issue #12): they stream
+  data outside the SQL result protocol, which a JSON response cannot carry. Such
+  statements fail the request with 400 and a deliberate error message; the
+  connection is reset, so the worker stays healthy. Server-side `COPY TO/FROM`
+  files and programs is untouched — PostgreSQL's role system governs it
+  (see SECURITY.md). Bulk data flows belong to dedicated tooling (e.g. PGIngest's
+  file-based `\copy`), not to this API.
 - `set_role` runs `SET ROLE` first; PostgreSQL decides, and only success is stored in
   the session. It is re-applied as a separate statement before every subsequent
   request. This is a **convenience default, not a security boundary** — arbitrary SQL

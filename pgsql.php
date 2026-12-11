@@ -63,7 +63,8 @@ function pg_http_for(?string $state): int {
 // the FIRST failing statement fails the request (the server skips the rest), and
 // with no error the LAST successful result is returned — pg_query() also returned
 // only the last one. Reading just the first pg_get_result() would swallow errors
-// of later statements and change multi-statement outcomes.
+// of later statements and change multi-statement outcomes. COPY is the one
+// exception to draining — see the comment inside the loop.
 function pg_run($pg, string $sql, ?array $params = null) {
     $sent = $params === null ? @pg_send_query($pg, $sql) : @pg_send_query_params($pg, $sql, $params);
     if (!$sent) pg_fail($pg, 'Query failed', 502);
@@ -72,6 +73,28 @@ function pg_run($pg, string $sql, ?array $params = null) {
     $error = null;     // first failure
     while (($r = @pg_get_result($pg)) !== false) {
         $status = pg_result_status($r);
+        // COPY (TO STDOUT / FROM STDIN) moves the protocol into a streaming
+        // sub-protocol. pg_get_result() never leaves it: it repeats the COPY
+        // status forever, so a plain drain loop spins at 100% CPU (DoS, issue
+        // #12) — and once in copy mode NOTHING else releases the connection
+        // either: this PHP binding has no PQgetCopyData to consume the stream,
+        // pg_close(), pg_cancel_query() and even request shutdown hang, and
+        // server-side cancel/terminate do not change the client state either
+        // (all verified against PostgreSQL 16). pg_connection_reset() —
+        // PQreset: drop the socket, reconnect with the same conninfo — is the
+        // one call that provably leaves copy mode and returns a working
+        // connection; stateless per-request connections make that reconnect
+        // free of side effects. The JSON API cannot stream COPY data by
+        // design, so the request fails deliberately instead.
+        if ($status === PGSQL_COPY_IN || $status === PGSQL_COPY_OUT) {
+            @pg_connection_reset($pg);
+            if ($error === null) {
+                $error = ['state' => null, 'msg' => 'COPY ' . ($status === PGSQL_COPY_IN ? 'from stdin' : 'to stdout')
+                    . ' streams data outside the SQL result protocol and is not supported by this API'];
+            }
+            pg_free_result($r);
+            continue;
+        }
         if ($status === PGSQL_TUPLES_OK || $status === PGSQL_COMMAND_OK) {
             if ($effective !== null) pg_free_result($effective);
             $effective = $r;

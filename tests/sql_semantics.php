@@ -131,6 +131,28 @@ try {
     [$status, $result] = query($port, $sid, ';');
     check($status === 400, "empty query: expected 400, got $status");
 
+    // COPY (issue #12): TO STDOUT / FROM STDIN move the protocol into streaming
+    // mode and used to spin the worker at 100% CPU forever (Starframe's report).
+    // The request must fail deliberately — quickly, i.e. before query()'s 5 s
+    // HTTP timeout, which is exactly what catches a hung worker here.
+    [$status, $result] = query($port, $sid, 'copy (select generate_series(1,3)) to stdout');
+    check($status === 400, "COPY to stdout: expected 400, got $status: " . json_encode($result));
+    check(isset($result['error']) && str_contains($result['error'], 'COPY'),
+        'COPY to stdout must report the deliberate error, got: ' . json_encode($result));
+
+    [$status, $result] = query($port, $sid, 'create temp table copy_probe(a int); copy copy_probe from stdin');
+    check($status === 400, "COPY from stdin: expected 400, got $status: " . json_encode($result));
+
+    // the worker must still serve queries after the COPY attempts: a fresh
+    // request hangs (and fails the timeout) if the reset did not free it
+    [$status, $result] = query($port, $sid, 'SELECT 41 + 1 AS v');
+    check($status === 200 && ($result['data'][0]['v'] ?? null) === '42',
+        'server unusable after COPY attempt: ' . json_encode($result));
+
+    // COPY inside a multi-statement string fails the request like any error
+    [$status, $result] = query($port, $sid, 'SELECT 1; copy (select 2) to stdout');
+    check($status === 400, 'COPY inside multi-statement: expected 400, got ' . $status);
+
     echo "multi-statement semantics tests passed\n";
 } finally {
     proc_terminate($server);
