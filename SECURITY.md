@@ -24,10 +24,15 @@ layer adds **no permission logic of its own** (push-down design):
 - **GRANTs and RLS decide what a connected role may do.** Anyone who reaches the
   endpoint may send arbitrary SQL from the browser console — by design. The PHP
   layer is authentication plumbing, not an application firewall.
-- **Profiles pin the target.** Profile values win over client input; setting
-  `user`/`dbname`/`host` in a profile locks connects server-side. By project
-  convention profiles deliberately carry **no passwords** — authentication uses the
-  credentials the client supplies at `connect` (or peer auth on sockets).
+- **Service definitions pin the target.** The client names a libpq service from the
+  installation allowlist and may send only `user` and `password`; every other
+  connection parameter (`hostaddr`, `port`, `dbname`, `sslmode`, `options`, …) is
+  rejected explicitly, so a client cannot redirect the connection or scan internal
+  destinations through connection errors (owner decision, issue #17). Explicit
+  client `user`/`password` override the service definition's own entries
+  (documented libpq precedence) — per-user authentication is preserved; service
+  definitions may carry their own credentials, and the administrator is responsible
+  for keeping them trusted, for the process environment, and for file permissions.
 - Predefined-command designs (PostgREST-style RPC-only) would contradict the
   push-down decision and are not pursued.
 
@@ -39,7 +44,7 @@ layer adds **no permission logic of its own** (push-down design):
 | Cross-site page (CSRF) | Cannot drive the API | `Content-Type: application/json` only; `SameSite=Strict` cookies |
 | XSS in the client app | Can act as the logged-in user (same as any session cookie app) | Inherent to session-cookie apps; the DB password itself never returns to the browser after `connect` |
 | Passive file read on the server (LFI, shared-host neighbor, misconfiguration) | Session files — including stored DB credentials in plaintext | See "Credentials in the session" below; save_path isolation, permissions, short lifetime |
-| Backup theft | Nothing, under the deployment assumption (sessions live on tmpfs and are never backed up; profiles carry no passwords) | Must be **verified per deployment**, see checklist |
+| Backup theft | Nothing, under the deployment assumption (sessions live on tmpfs and are never backed up; service definitions are administrator-managed files) | Must be **verified per deployment**, see checklist |
 | Code execution on the server | Everything the service can do — including the plaintext credentials in process memory | Out of scope for any storage-side crypto (see below); the real boundaries are pg_hba, network segmentation, and DB-level privileges |
 
 ## Credentials in the PHP session — the issue #11 decision
@@ -90,7 +95,7 @@ The reasoning, so it does not get relitigated without new facts:
   role. Revisit on compliance or concrete multi-tenant requirements.
 - **Profiles carry no passwords by convention**, so session files are the only
   plaintext credential store in the project. Do not "fix" #11 by moving passwords
-  into profiles — that would trade one plaintext location for another and weaken
+  into service definitions — that would trade one plaintext location for another and weaken
   the pinning story.
 
 ## Deployment hardening checklist
@@ -122,7 +127,14 @@ tmpfs), production must be checked explicitly:
    `COPY ... TO/FROM PROGRAM` and server file access — grant only knowingly.
 9. **`SECURITY DEFINER` functions.** Arbitrary SQL will call them; audit their
    `EXECUTE` grants.
-10. **Session ownership.** pgsql_api expects to own the PHP session; other apps on
+10. **Service definitions (issue #17).** The service file (`pg_service.conf`,
+    `PGSERVICEFILE`) is the connection target authority: keep it root- or
+    admin-owned with restrictive permissions, only define services that should be
+    reachable from the web server, and remember that clients may still override
+    `user`/`password` from it. pgsql_api reads no service files itself; the PHP
+    process environment (`PGSERVICEFILE`, `PGSYSCONFDIR`, `PGPASSFILE`) determines
+    what libpq resolves — for each PHP pool/user separately.
+11. **Session ownership.** pgsql_api expects to own the PHP session; other apps on
     the same host would share (and be logged out by) `logout`.
 
 ## Error handling and information disclosure
@@ -132,7 +144,7 @@ tmpfs), production must be checked explicitly:
   never replaces, the diagnostic). Mapping in `pg_http_for()`: 28→401, 42501→403,
   08→502, classes 53/57/58/XX→500, else 400 — deliberately conservative.
 - Connection-failure diagnostics are preserved, but known secrets (client password,
-  profile password, `password=` patterns) are redacted **before** the message
+  the client password and `password=` patterns) are redacted **before** the message
   reaches the server log or the response (issue #13). The log is asserted in tests.
 - `logout` reports success only for a confirmed session teardown; destroy failure
   responds 500 and clears nothing — the stored credentials then remain in place,

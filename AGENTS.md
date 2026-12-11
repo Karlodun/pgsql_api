@@ -36,14 +36,16 @@ adding permission logic here changes the design — ask the owner first.
   `tests/sql_semantics.php` guards this (self-skips without a local PostgreSQL).
 - `connect` performs **no role-attribute checks** in PHP: whether a role — superuser
   included — may authenticate is decided by PostgreSQL itself (`pg_hba.conf`,
-  profiles, role grants). Owner decision 2026-12-09; do not add PHP-side rejects for
-  superuser or other role attributes.
-- Credentials are stored in plaintext in the PHP session **by owner decision**
-  (issue #11 is deliberately open). The reasoning — and why split-key encryption,
-  same-host encryption, per-request passwords and persistent connections were all
-  rejected — is recorded in SECURITY.md. Do not "fix" this with storage crypto
-  without a new owner decision; the real boundary is pg_hba/network, not file
-  encryption.
+  service definitions, role grants). Owner decision 2026-12-09; do not add PHP-side
+  rejects for superuser or other role attributes.
+- **The connection destination comes exclusively from libpq service definitions**
+  (issue #17, owner decision 2026-12-11): the client names a service from the
+  allowlist in `pgsql_config.php` and may send only `user` and `password`; anything
+  else is rejected explicitly. PHP never locates, reads, parses or writes service
+  files, and never merges arbitrary client parameters into the conninfo — do not
+  reintroduce a profile/parameter-merging abstraction. The allowlist is
+  revalidated on every connection, including stored-session reconnects; legacy
+  session records are unusable by design.
 - Query errors are returned verbatim to the client (the client wrote the SQL);
   `pg_connect` diagnostics are scrubbed for secrets and logged server-side.
 - Errors use `fail()` / `pg_fail()` with proper HTTP status codes (see README).
@@ -52,7 +54,7 @@ adding permission logic here changes the design — ask the owner first.
 
 ## Server actions (the whole contract)
 
-`get_profiles`, `connect`, `set_role`, `list_roles`, `query` (with `params` for
+`get_services`, `connect`, `set_role`, `list_roles`, `query` (with `params` for
 `pg_query_params`), `logout`.
 
 ## Code style
