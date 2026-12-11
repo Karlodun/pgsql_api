@@ -34,6 +34,12 @@ adding permission logic here changes the design — ask the owner first.
   (parity with the sync API). Never read just the first `pg_get_result()` — that
   swallowed errors of later statements and changed multi-statement outcomes;
   `tests/sql_semantics.php` guards this (self-skips without a local PostgreSQL).
+  COPY is the one exception to draining: `COPY TO STDOUT/FROM STDIN` moves the
+  protocol into a streaming mode the drain loop cannot leave (the loop would
+  spin at 100% CPU — DoS, issue #12). On a COPY status `pg_run()` calls
+  `pg_connection_reset()` — the only verified working exit (closing, canceling,
+  consuming and even server-side cancel/terminate all hang or never release the
+  client) — and fails the request deliberately.
 - `connect` performs **no role-attribute checks** in PHP: whether a role — superuser
   included — may authenticate is decided by PostgreSQL itself (`pg_hba.conf`,
   service definitions, role grants). Owner decision 2026-12-09; do not add PHP-side
@@ -74,10 +80,13 @@ adding permission logic here changes the design — ask the owner first.
 php tests/connect_errors.php    # connect failures: diagnostics visible, secrets redacted
 php tests/logout_destroy.php    # logout failure semantics
 node tests/client_connid.mjs    # client conn_id routing
+php tests/sql_semantics.php     # multi-statement + COPY semantics over HTTP
 ```
 
-All three run without a live PostgreSQL. For manual end-to-end checks use
-`php -S` plus a database reachable via `pgsql_config.php`. Update or add tests in
+The first three run without a live PostgreSQL; `sql_semantics.php` self-skips
+unless a local cluster is reachable via socket/peer auth (CI provides one). For
+manual end-to-end checks use `php -S` plus a database reachable via
+`pgsql_config.php`. Update or add tests in
 the same change when behavior changes — every fix above carries its regression
 test.
 

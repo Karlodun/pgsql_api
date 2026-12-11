@@ -156,6 +156,36 @@ tmpfs), production must be checked explicitly:
 - The session id is regenerated at the first successful `connect`; connection ids
   are short random tokens used only within the authenticated session.
 
+## COPY streaming — the issue #12 DoS decision
+
+**Vector** (reported by Starframe, 2026-12-09): the multi-statement drain loop
+in `pg_run()` (afe926c) never exits on `COPY ... TO STDOUT` / `FROM STDIN`.
+Those statements move the wire protocol into a streaming sub-protocol;
+`pg_get_result()` then repeats the COPY status forever — a worker spins at
+100% CPU per such request. DoS class, one authenticated request per wedged
+worker.
+
+**Why ordinary escapes do not work** (all verified against PostgreSQL 16,
+2026-12-11): the PHP binding has no `PQgetCopyData`, so the stream cannot be
+consumed (`pg_consume_input`/`pg_connection_busy` never leave copy mode);
+`pg_cancel_query()` hangs; `pg_close()` hangs; abandoning the connection hangs
+the worker at request shutdown; server-side `pg_cancel_backend()` and even
+`pg_terminate_backend()` succeed on the server but the client state does not
+change. Once the COPY status is observed, the only verified recovery is
+`pg_connection_reset()` (PQreset: drop the socket, reconnect with the same
+conninfo) — it leaves copy mode immediately and returns a working connection;
+stateless per-request connections make the reconnect free of side effects.
+
+**Decision:** on a COPY status `pg_run()` resets the connection and fails the
+request deliberately (400, explicit message; a COPY inside a multi-statement
+string fails the whole request like any error). No SQL-text screening is added
+— COPY streaming is rejected at the protocol level only, keeping the push-down
+design intact. Streaming COPY to browser clients remains unsupported by
+design: bulk flows belong to server-side tooling (e.g. PGIngest's file-based
+`\copy`, executed by psql under its own role), where PostgreSQL's role system
+is the authority. Guarded by `tests/sql_semantics.php` (a hung worker fails the
+suite's HTTP timeout).
+
 ## Verification
 
 - `php tests/connect_errors.php` — diagnostics visible, secrets redacted in
@@ -164,4 +194,7 @@ tmpfs), production must be checked explicitly:
   be destroyed; idempotent on success.
 - `node tests/client_connid.mjs` — client connection routing (conn_id per call vs.
   pinned), no PostgreSQL required.
+- `php tests/sql_semantics.php` — multi-statement parity and the COPY
+  reset-then-fail behavior over HTTP against a local cluster (self-skips without
+  one; CI provides a container).
 - Manual end-to-end: `php -S` plus a database reachable via `pgsql_config.php`.
