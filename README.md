@@ -17,15 +17,18 @@ in PHP. PostgreSQL decides what a client may do. See [Security](#security).
 |---|---|
 | `pgsql.php` | The PHP endpoint (no framework, no dependencies) |
 | `pgsql.js` | Browser client (`Pgsql` class, no build step) |
-| `pgsql_config.php` | Connection profiles |
+| `pgsql_config.php` | Allowlist of exposed libpq service names |
 | `tests/connect_errors.php` | HTTP test for connection-failure handling |
 
 ## Setup
 
 1. Serve `pgsql.php` with a PHP web server (PHP 8+, `pgsql` extension, HTTPS — the
    session cookie is `Secure`-only).
-2. Define your connection profiles in `pgsql_config.php`.
-3. Include `pgsql.js` in your page.
+2. Define libpq service definitions for your databases in the PostgreSQL client
+   configuration (a file named by `PGSERVICEFILE`, `~/.pg_service.conf`, or the
+   system-wide `pg_service.conf`) — as the administrator.
+3. Expose the service names you want in `pgsql_config.php`.
+4. Include `pgsql.js` in your page.
 
 ```html
 <script src="pgsql.js"></script>
@@ -34,26 +37,35 @@ in PHP. PostgreSQL decides what a client may do. See [Security](#security).
 The client finds `pgsql.php` next to its own `<script src>` location; override with
 `new Pgsql({ baseUrl: ... })`.
 
-### Profiles (`pgsql_config.php`)
+### Services (`pgsql_config.php` + service definitions)
 
-A profile may set any PostgreSQL conninfo key — e.g. `service`, `host`, `hostaddr`,
-`port`, `dbname`, `user`, `password`, `sslmode`, `connect_timeout`, `options`,
-`application_name`. Anything a profile omits can be supplied per connect call by the
-client (typically `user` and `password`); profile values win over client values.
-Omitting `host` uses the Unix socket (e.g. peer auth).
+Connections use **native libpq service definitions**. All connection parameters —
+`host`, `hostaddr`, `port`, `dbname`, `sslmode`, `options`, … — live in the
+PostgreSQL client configuration and are managed by the administrator; pgsql_api
+never locates, reads, parses or writes service files. The client names a service
+and authenticates with `user`/`password`; every other connection parameter is
+rejected explicitly (issue #17).
 
 ```php
 <?php
-$pgsql_profiles = [
+// pgsql_config.php — the allowlist + presentation metadata only:
+$pgsql_services = [
     'dev_local' => [
-        'host' => 'localhost',
-        'dbname' => 'dev',
-        'port' => 5432,
         'class' => 'dev',                       // optional display fields:
         'description' => 'Localhost dev db',    // name, class, description
     ],
 ];
 ```
+
+```ini
+# the administrator's service definition (e.g. ~/.pg_service.conf):
+[dev_local]
+host=localhost
+port=5432
+dbname=dev
+```
+
+Reference: [libpq service files](https://www.postgresql.org/docs/current/libpq-pgservice.html).
 
 ## Client API (`pgsql.js`)
 
@@ -63,12 +75,12 @@ await db.connect('dev_local', user, password); // returns {conn_id, session_user
 const res = await db.query('select * from t where id = $1', { params: [42] });
 await db.setRole('reporting_role');            // null switches back to the login role
 const roles = await db.listRoles();            // {all_roles: [...], current_roles: [...]}
-const profiles = await db.getProfiles();
+const services = await db.getServices();
 await db.logout();
 ```
 
 - The first `connect()` becomes the default connection; pass `conn_id` to address
-  others (`query(sql, { connId })`, `connect(profile, user, pw, { connId })`).
+  others (`query(sql, { connId })`, `connect(service, user, pw, { connId })`).
 - `connect()` pins the returned `conn_id` client-side; `logout()` clears it.
 - Errors throw with `e.status` (HTTP code) and `e.payload` (server body).
 - `opts.signal` (AbortSignal) is forwarded to `fetch()` on every call.
@@ -78,8 +90,8 @@ await db.logout();
 One endpoint, `POST` with `Content-Type: application/json`:
 
 ```json
-{"action": "get_profiles"}
-{"action": "connect", "profile_id": "dev_local", "credentials": {"user": "...", "password": "..."}}
+{"action": "get_services"}
+{"action": "connect", "service": "dev_local", "credentials": {"user": "...", "password": "..."}}
 {"action": "set_role", "role": "some_role"}
 {"action": "list_roles"}
 {"action": "query", "sql": "select * from t where id = $1", "params": [42]}
@@ -96,7 +108,7 @@ the SQLSTATE is known, it is included and mapped conservatively:
 | 400 | Missing/invalid input, or SQL PostgreSQL rejected (syntax, unknown objects, data/integrity errors) |
 | 401 | PostgreSQL rejected the credentials (SQLSTATE class 28) |
 | 403 | Insufficient privilege (42501), e.g. a denied `SET ROLE` |
-| 404 | Unknown `profile_id` or connection id |
+| 404 | Unknown `service` or connection id |
 | 415 | Content-Type is not `application/json` |
 | 500 | Server-side PostgreSQL failure (resources, operator intervention, system, internal) |
 | 502 | Could not connect to PostgreSQL / connection lost (SQLSTATE class 08) |
@@ -105,6 +117,11 @@ Behavior notes:
 
 - Connections are **stateless**: opened per request, closed afterwards. Therefore
   transactions, temp tables, and prepared statements only live within one request.
+- The connection target is built exclusively from the service definition plus the
+  submitted `user`/`password`. Explicit client values override the service
+  definition's own entries (documented libpq precedence), so per-user PostgreSQL
+  authentication is preserved. Any other client-supplied connection parameter is
+  rejected with 400 (issue #17).
 - `params` are bound with `pg_query_params` — values never become part of the SQL
   string (booleans → `'t'/'f'`, arrays → JSON, `null` → SQL NULL).
 - Multi-statement strings keep the classic semantics: the first failing statement
@@ -133,8 +150,12 @@ layer adds no permission logic of its own (push-down):
   performs no role-attribute checks in PHP (owner decision, issue #15). GRANTs and
   RLS decide what a connected role may do: anyone reaching the endpoint may send
   arbitrary SQL from the browser console, by design.
-- Profiles pin the target: their values win over client input, so `user`/`dbname`/
-  `host` can be locked server-side; by convention profiles carry no passwords.
+- **Service definitions pin the target** (issue #17): the client names a service
+  from the installation allowlist and may send only `user` and `password` — every
+  other connection parameter is rejected explicitly, so a client cannot redirect
+  the connection via `hostaddr`, `port`, `options`, … Service definitions are
+  administrator-managed libpq configuration; explicit client `user`/`password`
+  override the definition's own entries, preserving per-user authentication.
 - CSRF: only `application/json` bodies are accepted, cookies are `SameSite=Strict`,
   and the session id is regenerated at the first successful `connect`
   (`session.use_strict_mode` is enabled).

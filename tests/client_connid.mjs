@@ -23,6 +23,10 @@ const db = new Pgsql({ baseUrl: "http://test/pgsql.php" });
 
 await db.connect("p", "u", "pw");                       // server returns conn_id SRV
 check(db.connId === "SRV", "connect pins the returned conn_id");
+check(calls.at(-1).body.service === "p" && calls.at(-1).body.profile_id === undefined,
+  "connect addresses a service, not a profile");
+check(calls.at(-1).body.credentials.user === "u" && calls.at(-1).body.credentials.password === "pw",
+  "connect sends only user/password as credentials");
 
 await db.query("select 1");
 check(calls.at(-1).body.conn_id === "SRV", "query uses the pinned conn_id");

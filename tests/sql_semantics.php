@@ -24,20 +24,27 @@ fclose($pick);
 $temp = sys_get_temp_dir() . '/pgsql-sql-semantics-' . bin2hex(random_bytes(4));
 check(mkdir($temp) !== false, "cannot create $temp");
 copy(dirname(__DIR__) . '/pgsql.php', "$temp/pgsql.php");
-// Local default: no host → unix socket, no user → OS user (peer auth) — the least
-// assumption that still works on any standard local cluster. CI overrides via
-// PGSQL_TEST_* env vars (TCP + password against a service container).
-$profile = ['dbname' => getenv('PGSQL_TEST_DBNAME') ?: 'postgres'];
+file_put_contents("$temp/pgsql_config.php", "<?php\n\$pgsql_services = ['local' => ['description' => 'test target']];\n");
+
+// The service definition: local default is a unix socket + peer auth (no host,
+// no user — the least assumption that works on any standard local cluster).
+// CI overrides via PGSQL_TEST_* env vars (TCP + password against a service
+// container). This test is the deployment for its own spawned server.
+$svc = '[local]' . "\n" . 'dbname=' . (getenv('PGSQL_TEST_DBNAME') ?: 'postgres') . "\n";
 foreach (['host' => 'PGSQL_TEST_HOST', 'port' => 'PGSQL_TEST_PORT', 'user' => 'PGSQL_TEST_USER', 'password' => 'PGSQL_TEST_PASSWORD'] as $key => $env) {
     $v = getenv($env);
-    if ($v !== false && $v !== '') $profile[$key] = $v;
+    if ($v !== false && $v !== '') $svc .= "$key=$v\n";
 }
-file_put_contents("$temp/pgsql_config.php", "<?php\n\$pgsql_profiles = ['local' => " . var_export($profile, true) . "];\n");
+file_put_contents("$temp/pg_service.conf", $svc);
 
+$env = getenv();
+$env['PGSERVICEFILE'] = "$temp/pg_service.conf";
 $server = proc_open(
     [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $temp],
     [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
-    $pipes
+    $pipes,
+    null,
+    $env
 );
 check(is_resource($server), 'cannot start the PHP built-in server');
 
@@ -74,7 +81,7 @@ try {
     $ctx = stream_context_create(['http' => [
         'method'        => 'POST',
         'header'        => "Content-Type: application/json\r\n",
-        'content'       => '{"action":"connect","profile_id":"local"}',
+        'content'       => '{"action":"connect","service":"local"}',
         'ignore_errors' => true,
         'timeout'       => 5,
     ]]);

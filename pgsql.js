@@ -65,12 +65,6 @@
 
       // If you want to pin a connection id as “default” on client side too
       this.connId = typeof o.connId === "string" && o.connId.length ? o.connId : null;
-
-      // Default application_name to help you see clients in pg_stat_activity
-      this.applicationName =
-        typeof o.applicationName === "string" && o.applicationName.length
-          ? o.applicationName
-          : null;
     }
 
     async request(action, payload, opts) {
@@ -100,30 +94,23 @@
 
     // --- API methods ---
 
-    async getProfiles(opts) {
-      const out = await this.request("get_profiles", {}, opts);
+    async getServices(opts) {
+      const out = await this.request("get_services", {}, opts);
       return out.data;
     }
 
-    async connect(profileId, user, password, opts) {
+    // service: a libpq service name from the installation's allowlist
+    // (getServices). The client controls nothing else about the connection
+    // destination — host, port, dbname etc. live in the administrator's
+    // service definition (issue #17).
+    async connect(service, user, password, opts) {
       const o = opts && typeof opts === "object" ? opts : {};
-      const credentials = {
-        user: String(user),
-        password: String(password),
-      };
-
-      if (this.applicationName && !("application_name" in (o.credentials || {}))) {
-        credentials.application_name = this.applicationName;
-      }
-
-      // Allow per-call override/extra credentials (e.g. application_name)
-      if (o.credentials && typeof o.credentials === "object") {
-        for (const k of Object.keys(o.credentials)) credentials[k] = o.credentials[k];
-      }
-
       const payload = {
-        profile_id: String(profileId),
-        credentials,
+        service: String(service),
+        credentials: {
+          user: String(user),
+          password: String(password),
+        },
       };
 
       if (o.connId) payload.conn_id = String(o.connId);

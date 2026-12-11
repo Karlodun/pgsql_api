@@ -64,12 +64,13 @@ try {
     }
     check($ready, 'PHP server did not start');
 
-    // Pre-seed a session file with credentials (files-handler serialization).
-    // Strict mode accepts it: the id corresponds to an existing session.
+    // Pre-seed a session file with a stored service connection (files-handler
+    // serialization, service format). Strict mode accepts it: the id
+    // corresponds to an existing session.
     $sidValue = bin2hex(random_bytes(16));
     $sid = "PHPSESSID=$sidValue";
     file_put_contents("$save/sess_$sidValue",
-        'connections|a:1:{s:8:"password";s:14:"synthetic_cred";}');
+        'connections|a:1:{s:7:"defconn";a:3:{s:7:"service";s:9:"dev_local";s:4:"user";s:4:"test";s:8:"password";s:14:"synthetic_cred";}}default_connection|s:7:"defconn";');
 
     // break deletion: the files handler cannot unlink from a read-only directory
     check(chmod($save, 0500), 'cannot make the save_path read-only');

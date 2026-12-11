@@ -18,6 +18,10 @@ header('Cache-Control: no-store');
 
 require_once __DIR__ . '/pgsql_config.php';
 
+// The allowlist of libpq service names this installation exposes (see the
+// comment in pgsql_config.php). An absent entry means "nothing exposed".
+$pgsql_services ??= [];
+
 $_SESSION['connections'] ??= [];
 $_SESSION['default_connection'] ??= null;
 
@@ -117,18 +121,35 @@ function random_conn_id(int $len = 4, int $tries = 10): string {
         . $tries . ' attempts. Increase id length or check session state.', 500);
 }
 
-function pg_connection(array $connection, array $profile): mixed
+function pg_service_connection(string $service, array $credentials, array $services): mixed
 {
-    $p = array_merge($connection, $profile);
+    // The allowlist is the authority on what this installation exposes. It is
+    // revalidated on EVERY connection, including reconnects from stored session
+    // state, so a service removed from the config stops working immediately
+    // and existing-but-unpublished services are unreachable (issue #17).
+    if (!isset($services[$service]) || !is_array($services[$service])) {
+        fail('Unknown service: ' . $service, 404);
+    }
 
-    $keys = ['service','host','hostaddr','port','dbname','user','password','sslmode','connect_timeout','options','application_name'];
+    // libpq resolves the service definition; the only client-controlled values
+    // are the login role and its password. Explicit parameters override the
+    // service file's entries, so per-user PostgreSQL authentication is
+    // preserved. Everything else about the destination (host, port, dbname,
+    // sslmode, ...) is the administrator's service configuration and can never
+    // arrive from the client — there is no parameter merging here anymore.
+    $quote = static function (string $v): string {
+        // libpq conninfo quoting: a value with whitespace, quotes or backslashes
+        // becomes a single-quoted literal with escaped backslashes and quotes,
+        // so no value can smuggle additional parameters into the conninfo.
+        return preg_match('/[\s\'\\\\]/', $v)
+            ? "'" . str_replace(["\\", "'"], ["\\\\", "\\'"], $v) . "'"
+            : $v;
+    };
 
-    $parts = [];
-    foreach ($keys as $k) {
-        if (!isset($p[$k]) || $p[$k] === '') continue;
-        $v = (string)$p[$k];
-        if (preg_match('/[\s\'\\\\]/', $v)) $v = "'" . str_replace(["\\","'"], ["\\\\","\\'"], $v) . "'";
-        $parts[] = $k . '=' . $v;
+    $parts = ['service=' . $quote($service)];
+    foreach (['user', 'password'] as $field) {
+        $v = $credentials[$field] ?? null;
+        if (is_string($v) && $v !== '') $parts[] = $field . '=' . $quote($v);
     }
 
     // Capture the warning from this attempt: there is no connection object for
@@ -151,9 +172,8 @@ function pg_connection(array $connection, array $profile): mixed
         // or the client. The diagnostic itself stays visible (maintainer
         // decision on issue #13: do not replace it with a generic error) —
         // only the secret substrings are masked.
-        foreach ([$connection['password'] ?? '', $profile['password'] ?? ''] as $secret) {
-            if (is_string($secret) && $secret !== '') $details = str_replace($secret, '[redacted]', $details);
-        }
+        $secret = $credentials['password'] ?? '';
+        if (is_string($secret) && $secret !== '') $details = str_replace($secret, '[redacted]', $details);
         // an echoed conninfo string carries password=... as well
         $details = preg_replace("/password=(?:'[^']*'|[^'\s]*)/", 'password=[redacted]', $details) ?? $details;
         error_log('pgsql_api: pg_connect failed: ' . $details);
@@ -174,14 +194,14 @@ $action = $in['action'] ?? null;
 
 if (!$action) fail('Missing action');
 
-if ('get_profiles' === $action) {
+if ('get_services' === $action) {
     session_write_close(); // no session state needed: release the lock
     $out = [];
-    foreach ($pgsql_profiles as $profile_id => $p) {
-        $out[$profile_id] = [
-            'name' => $p['name'] ?? $profile_id,
-            'class' => $p['class'] ?? null,
-            'description' => $p['description'] ?? null,
+    foreach ($pgsql_services as $service_id => $meta) {
+        $out[$service_id] = [
+            'name' => $meta['name'] ?? $service_id,
+            'class' => $meta['class'] ?? null,
+            'description' => $meta['description'] ?? null,
         ];
     }
     j(['data' => $out]);
@@ -227,17 +247,25 @@ if ('logout' === $action) {
 }
 
 if ('connect' === $action) {
-    if (!isset($in['profile_id']) || !is_string($in['profile_id'])) fail('Missing profile_id');
+    if (!isset($in['service']) || !is_string($in['service'])) fail('Missing service');
     $in['conn_id'] ??= random_conn_id(4);
     $c = $in['credentials'] ?? [];
     if (!is_array($c)) fail('credentials must be an object');
-    // limiting app_name to 64 chars:
-    if (isset($c['application_name'])) $c['application_name'] = substr((string)$c['application_name'], 0, 64);
 
-    $p = $pgsql_profiles[$in['profile_id']] ?? null;
-    if (!is_array($p)) fail('Unknown profile_id: ' . $in['profile_id'], 404);
+    // Issue #17: the service name is the only destination choice the client
+    // makes, and user/password are the only values it authenticates with.
+    // Unsupported connection parameters are rejected explicitly instead of
+    // being ignored — silent acceptance would hide bypass attempts.
+    foreach (array_keys($c) as $k) {
+        if (!in_array($k, ['user', 'password'], true)) fail('Unsupported connection parameter: ' . $k);
+    }
+    $c = [
+        'service'  => $in['service'],
+        'user'     => isset($c['user']) ? (string)$c['user'] : null,
+        'password' => isset($c['password']) ? (string)$c['password'] : null,
+    ];
 
-    $pg = pg_connection($c, $p);
+    $pg = pg_service_connection($c['service'], $c, $pgsql_services);
 
     $res_dbrole = pg_run($pg, "select session_user, current_role");
 
@@ -248,7 +276,6 @@ if ('connect' === $action) {
 
     $_SESSION['connections'][$in['conn_id']] = array_merge(
         $c,
-        ['profile_id'   => $in['profile_id']],
         $val_dbrole
         );
 
@@ -267,14 +294,17 @@ $conn_id = $in['conn_id'] ?? $_SESSION['default_connection'];
 if (!isset($_SESSION['connections'][$conn_id])) fail('Connection not found: ' . $conn_id, 404);
 
 $c = $_SESSION['connections'][$conn_id]; //connection
-$p = $pgsql_profiles[$c['profile_id']] ?? null; //profile
-if (!is_array($p)) fail('Unknown profile_id: ' . ($c['profile_id'] ?? ''), 404);
+// Legacy session records (pre-service profiles) carry no service name: they
+// must not bypass the current restrictions, so they are unusable — reconnect.
+if (!isset($c['service']) || !is_string($c['service'])) fail('Connection not found (legacy session format): ' . $conn_id, 404);
 
 // Only set_role writes to the session. Everything else releases the session lock now,
 // so independent requests of one browser run in parallel.
 if ('set_role' !== $action) session_write_close();
 
-$pg = pg_connection($c, $p);
+// The allowlist is revalidated inside — a service removed from the config
+// stops working here as well.
+$pg = pg_service_connection($c['service'], $c, $pgsql_services);
 
 // Switching the current role. PostgreSQL decides whether the switch is allowed;
 // it is checked with SET ROLE right now and only then stored in the session,
